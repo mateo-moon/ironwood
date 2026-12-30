@@ -7,6 +7,7 @@ import (
 
 	//"math"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/Arceliar/phony"
@@ -75,6 +76,9 @@ func (ps *peers) addPeer(key publicKey, conn net.Conn, prio uint8) (*peer, error
 		p.monitor.pDelay = ps.core.config.peerTimeout // It doesn't make sense to start the ping delay any shorter than this
 		p.writer.peer = p
 		p.writer.wbuf = bufio.NewWriter(p.conn)
+		if c, ok := p.conn.(recoveryConn); ok && c.RecoveryEnabled() {
+			p.writer.probes = &tailProbes{conn: c}
+		}
 		p.order = ps.order
 		ps.order++
 		ps.peers[p.key][p] = struct{}{}
@@ -108,12 +112,13 @@ type peer struct {
 	port        peerPort
 	prio        uint8
 	queue       packetQueue
+	queueLimit  uint64 // last cap applied on this peer's queue actor
 	order       uint64 // order in which peers were connected (relative uptime)
 	monitor     peerMonitor
 	writer      peerWriter
-	ready       bool      // is the writer ready for traffic?
-	srst        time.Time // sigReq send time
-	srrt        time.Time // sigRes receive time
+	ready       bool         // is the writer ready for traffic?
+	srst        time.Time    // sigReq send time
+	debugRTT    atomic.Int64 // nanoseconds published from the peer actor
 }
 
 type peerMonitor struct {
@@ -182,13 +187,20 @@ func (m *peerMonitor) recv(pType wirePacketType) {
 
 type peerWriter struct {
 	phony.Inbox
-	peer *peer
-	wbuf *bufio.Writer
-	seq  uint64
+	peer   *peer
+	wbuf   *bufio.Writer
+	seq    uint64
+	probes *tailProbes
 }
 
 func (w *peerWriter) _write(bs []byte, pType wirePacketType) {
+	if ctrl := w.peer.peers.core.config.bulkController; ctrl != nil && pType == wireTraffic {
+		ctrl.Pace(len(bs), w.peer.done)
+	}
 	w.peer.monitor.sent(pType)
+	if w.probes != nil {
+		w.probes.writing(pType)
+	}
 	// _, _ = w.peer.conn.Write(bs)
 	_, _ = w.wbuf.Write(bs)
 	w.seq++
@@ -319,6 +331,7 @@ func (p *peer) _handleSigReq(bs []byte) error {
 func (p *peer) sendSigReq(from phony.Actor, req *routerSigReq) {
 	p.sendDirect(from, wireProtoSigReq, req, func() {
 		p.srst = time.Now()
+		p.debugRTT.Store(0)
 	})
 }
 
@@ -330,8 +343,8 @@ func (p *peer) _handleSigRes(bs []byte) error {
 	if !res.check(p.peers.core.crypto.publicKey, p.key) {
 		return types.ErrBadMessage
 	}
-	p.srrt = time.Now()
-	rtt := p.srrt.Sub(p.srst)
+	rtt := time.Since(p.srst)
+	p.debugRTT.Store(int64(rtt))
 	p.peers.core.router.handleResponse(p, p, res, rtt)
 	return nil
 }
@@ -432,29 +445,41 @@ func (p *peer) _push(packet pqPacket) {
 		return
 	}
 	// We're waiting, so queue the packet up for later
-	/*
-		if info, ok := p.queue.peek(); ok && time.Since(info.time) > 25*time.Millisecond {
-			// The queue already has a significant delay
-			// Drop the oldest packet from the larget queue to make room
-			p.queue.drop()
-		}
-	*/
 	// Add the packet to the queue
 	p.queue.push(packet)
 	// Drop any excess
-	for p.queue.size > p.peers.core.config.peerMaxMessageSize {
+	limit := p.peers.core.config.sendQueueLimit()
+	if ctrl := p.peers.core.config.bulkController; ctrl != nil {
+		head, _ := p.queue.peek()
+		limit = ctrl.QueueLimit(p.queue.size, head.time)
+	}
+	p.queueLimit = limit
+	var drops uint64
+	for p.queue.size > limit {
 		p.queue.drop()
+		drops++
+	}
+	p._reportQueue(drops)
+}
+
+// Optional observation on this peer's actor. The callback must not block.
+func (p *peer) _reportQueue(drops uint64) {
+	if obs, ok := p.conn.(interface {
+		ReportPeerQueue(limit, queued, dropped uint64)
+	}); ok {
+		obs.ReportPeerQueue(p.queueLimit, p.queue.size, drops)
 	}
 }
 
 func (p *peer) pop() {
 	p.Act(nil, func() {
 		if info, ok := p.queue.pop(); ok {
+			p._reportQueue(0)
 			p.writer.sendPacket(info.packet.wireType(), info.packet, nil)
 		} else {
 			p.ready = true
 			p.writer.Act(nil, func() {
-				p.writer.wbuf.Flush()
+				p.writer._flush()
 			})
 		}
 	})

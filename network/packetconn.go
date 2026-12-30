@@ -22,6 +22,7 @@ type PacketConn struct {
 	recv         chan *traffic //read buffer
 	recvReady    uint64
 	recvq        packetQueue
+	rxStats      *receiveCounters
 	readDeadline *deadline
 	closeMutex   sync.Mutex
 	closed       chan struct{}
@@ -40,6 +41,9 @@ func NewPacketConn(secret ed25519.PrivateKey, options ...Option) (*PacketConn, e
 func (pc *PacketConn) init(c *core) {
 	pc.core = c
 	pc.recv = make(chan *traffic, 1)
+	if c.config.traceReceive {
+		pc.rxStats = new(receiveCounters)
+	}
 	pc.readDeadline = newDeadline()
 	pc.closed = make(chan struct{})
 	pc.Debug.init(c)
@@ -210,17 +214,7 @@ func (pc *PacketConn) handleTraffic(from phony.Actor, tr *traffic) {
 			case <-pc.closed:
 			}
 		} else {
-			/*
-				if info, ok := pc.recvq.peek(); ok && time.Since(info.time) > 25*time.Millisecond {
-					// The queue already has a significant delay
-					// Drop the oldest packet from the larget queue to make room
-					pc.recvq.drop()
-				}
-			*/
-			pc.recvq.push(tr)
-			for pc.recvq.size > pc.core.config.peerMaxMessageSize {
-				pc.recvq.drop()
-			}
+			pc.enqueueReceive(tr)
 		}
 	})
 }
@@ -228,6 +222,9 @@ func (pc *PacketConn) handleTraffic(from phony.Actor, tr *traffic) {
 func (pc *PacketConn) doPop() {
 	pc.actor.Act(nil, func() {
 		if info, ok := pc.recvq.pop(); ok {
+			if pc.rxStats != nil {
+				pc.rxStats.served(pc.recvq.size, info.time)
+			}
 			select {
 			case pc.recv <- info.packet.(*traffic):
 			case <-pc.closed:

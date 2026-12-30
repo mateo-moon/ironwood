@@ -13,6 +13,10 @@ type config struct {
 	peerKeepAliveDelay time.Duration
 	peerTimeout        time.Duration
 	peerMaxMessageSize uint64
+	peerSendQueueBytes uint64
+	receiveBytes       uint64
+	traceReceive       bool
+	bulkController     BulkController
 	bloomTransform     func(ed25519.PublicKey) ed25519.PublicKey
 	pathNotify         func(ed25519.PublicKey)
 	pathTimeout        time.Duration
@@ -63,6 +67,50 @@ func WithPeerMaxMessageSize(size uint64) Option {
 	return func(c *config) {
 		c.peerMaxMessageSize = size
 	}
+}
+
+// WithPeerSendQueueBytes caps the waiting packets of each peer separately
+// from its maximum message and receive sizes. Zero preserves the default.
+func WithPeerSendQueueBytes(bytes uint64) Option {
+	return func(c *config) { c.peerSendQueueBytes = bytes }
+}
+
+// WithReceiveQueueBytes sets the local delivery budget per PacketConn.
+// Zero retains the old one-message budget. This never changes the wire MTU.
+func WithReceiveQueueBytes(bytes uint64) Option {
+	return func(c *config) { c.receiveBytes = bytes }
+}
+
+// WithReceiveQueueStats enables aggregate receive diagnostics.
+func WithReceiveQueueStats() Option {
+	return func(c *config) { c.traceReceive = true }
+}
+
+func (c *config) receiveLimit() uint64 {
+	if c.receiveBytes != 0 {
+		return c.receiveBytes
+	}
+	return c.peerMaxMessageSize
+}
+
+// BulkController manages one dedicated outbound peer. QueueLimit runs on
+// the queue actor before trimming and must return promptly. Pace may wait on
+// the separate writer actor and should stop waiting when done is closed.
+type BulkController interface {
+	QueueLimit(queued uint64, oldest time.Time) uint64
+	Pace(size int, done <-chan struct{})
+}
+
+// WithBulkController enables feedback on a dedicated, single-peer PacketConn.
+func WithBulkController(controller BulkController) Option {
+	return func(c *config) { c.bulkController = controller }
+}
+
+func (c *config) sendQueueLimit() uint64 {
+	if c.peerSendQueueBytes != 0 {
+		return c.peerSendQueueBytes
+	}
+	return c.peerMaxMessageSize
 }
 
 func WithBloomTransform(xform func(key ed25519.PublicKey) ed25519.PublicKey) Option {

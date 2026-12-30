@@ -1,6 +1,7 @@
 package encrypted
 
 import (
+	"bytes"
 	"encoding/binary"
 	"time"
 
@@ -102,6 +103,15 @@ func (mgr *sessionManager) handleData(from phony.Actor, pub *edPub, data []byte)
 }
 
 func (mgr *sessionManager) _handleInit(pub *edPub, init *sessionInit) {
+	// If both peers opened at once, agree on one initiator before either
+	// consumes its pending message. Otherwise both advance as responders
+	// and can get one generation ahead of each other at the next rotation.
+	// The lower identity keeps its pending open. Re-send it in case the
+	// original was lost. The other peer follows the ordinary responder path.
+	if buf := mgr.buffers[*pub]; buf != nil && bytes.Compare(mgr.pc.secretEd.pub()[:], pub[:]) < 0 {
+		mgr.sendInit(pub, &buf.init)
+		return
+	}
 	if info, buf := mgr._sessionForInit(pub, init); info != nil {
 		info.handleInit(mgr, init)
 		if buf != nil && buf.data != nil {
