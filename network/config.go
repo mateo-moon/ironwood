@@ -21,6 +21,8 @@ type config struct {
 	pathNotify         func(ed25519.PublicKey)
 	pathTimeout        time.Duration
 	pathThrottle       time.Duration
+	pendingPathKey     publicKey
+	pendingPathBytes   uint64
 }
 
 type Option func(*config)
@@ -134,5 +136,20 @@ func WithPathTimeout(duration time.Duration) Option {
 func WithPathThrottle(duration time.Duration) Option {
 	return func(c *config) {
 		c.pathThrottle = duration
+	}
+}
+
+// WithPendingPathQueue retains an ordered burst for one known direct peer
+// during route discovery. The first 512 packets fitting within limit payload
+// bytes are kept. A zero limit or invalid key preserves the single slot.
+func WithPendingPathQueue(key ed25519.PublicKey, limit uint64) Option {
+	var dest publicKey
+	if len(key) == len(dest) {
+		copy(dest[:], key)
+	} else {
+		limit = 0
+	}
+	return func(c *config) {
+		c.pendingPathKey, c.pendingPathBytes = dest, limit
 	}
 }

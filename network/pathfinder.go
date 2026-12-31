@@ -11,11 +11,12 @@ const pathfinderTrafficCache = true
 
 // WARNING The pathfinder should only be used from within the router's actor, it's not threadsafe
 type pathfinder struct {
-	router *router
-	info   pathNotifyInfo
-	paths  map[publicKey]pathInfo
-	rumors map[publicKey]pathRumor
-	logger func(*pathLookup)
+	router  *router
+	info    pathNotifyInfo
+	paths   map[publicKey]pathInfo
+	rumors  map[publicKey]pathRumor
+	pending pendingPathQueue
+	logger  func(*pathLookup)
 }
 
 func (pf *pathfinder) init(r *router) {
@@ -154,6 +155,11 @@ func (pf *pathfinder) _handleNotify(fromKey publicKey, notify *pathNotify) {
 			rumor.traffic = nil
 			pf.rumors[xform] = rumor
 		}
+		// Only the first verified route for the exact peer can drain its
+		// pending burst. Wait until the route is installed before sending.
+		if pf.pending.lookup != nil && notify.source == pf.router.core.config.pendingPathKey {
+			defer pf.pending.flush(pf)
+		}
 	}
 	info.path = notify.info.path
 	info.seq = notify.info.seq
@@ -188,6 +194,9 @@ func (pf *pathfinder) _rumorSendLookup(dest publicKey) {
 					}
 					delete(pf.rumors, xform)
 					timer.Stop()
+					if pf.pending.lookup == timer {
+						pf.pending.discard()
+					}
 					if rumor.traffic != nil {
 						freeTraffic(rumor.traffic)
 					}
@@ -222,6 +231,16 @@ func (pf *pathfinder) _handleTraffic(tr *traffic) {
 		if cache {
 			xform := pf.router.blooms.xKey(tr.dest)
 			if rumor, isIn := pf.rumors[xform]; isIn {
+				cfg := &pf.router.core.config
+				if cfg.pendingPathBytes != 0 && tr.dest == cfg.pendingPathKey {
+					// A local lookup can install the route synchronously.
+					if _, resolved := pf.paths[tr.dest]; resolved {
+						pf._handleTraffic(tr)
+					} else {
+						pf.pending.push(pf.router.core, rumor.timer, tr)
+					}
+					return
+				}
 				if rumor.traffic != nil {
 					freeTraffic(rumor.traffic)
 				}

@@ -76,11 +76,23 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	if uint64(len(p)) > pc.MTU() {
 		return 0, types.ErrOversizedMessage
 	}
-	n = len(p)
 	var dest edPub
 	copy(dest[:], destKey)
-	pc.sessions.writeTo(dest, append(allocBytes(0), p...))
-	return
+	if err := pc.sessions.writeTo(dest, append(allocBytes(0), p...)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Close shuts down the connection and releases pending session payloads.
+func (pc *PacketConn) Close() error {
+	err := pc.PacketConn.Close()
+	phony.Block(&pc.sessions, func() {
+		for key, buf := range pc.sessions.buffers {
+			pc.sessions._discardBuffer(key, buf)
+		}
+	})
+	return err
 }
 
 // MTU returns the maximum transmission unit of the PacketConn, i.e. maximum safe message size to send over the network.

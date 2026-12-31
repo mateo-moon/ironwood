@@ -117,7 +117,16 @@ func TestSimultaneousOpenRoles(t *testing.T) {
 // Exercise real, ordered packets. Hold off starting both encrypted readers
 // until both initial writes are pending, then cross several rotation boundaries.
 func TestSimultaneousOpenDelivery(t *testing.T) {
+	testSimultaneousOpenDelivery(t, 1)
+}
+
+func testSimultaneousOpenDelivery(t *testing.T, burst int) {
+	t.Helper()
 	a, b := pairedOpens(t)
+	if burst > 1 {
+		a.EnablePendingQueue(b.secretEd.pub().asKey(), uint64(burst))
+		b.EnablePendingQueue(a.secretEd.pub().asKey(), uint64(burst))
+	}
 	x, y := net.Pipe()
 	defer x.Close()
 	defer y.Close()
@@ -154,7 +163,7 @@ func TestSimultaneousOpenDelivery(t *testing.T) {
 	read := func(pc *PacketConn) <-chan result {
 		ch := make(chan result, 64)
 		go func() {
-			for i := 0; i < 1+4*(12+2); i++ {
+			for i := 0; i < burst+4*(12+2); i++ {
 				var p [8]byte
 				n, src, err := pc.ReadFrom(p[:])
 				ch <- result{p[0], n, src, err}
@@ -177,13 +186,21 @@ func TestSimultaneousOpenDelivery(t *testing.T) {
 			t.Fatalf("missing packet %d", value)
 		}
 	}
-	send(a, b, 1)
-	send(b, a, 2)
+	for i := 0; i < burst; i++ {
+		send(a, b, byte(1+2*i))
+		send(b, a, byte(2+2*i))
+	}
 	pendingOpen(t, a, b)
 	pendingOpen(t, b, a)
 	received[a], received[b] = read(a), read(b)
-	receive(b, a, 1)
-	receive(a, b, 2)
+	for i := 0; i < burst; i++ {
+		receive(b, a, byte(1+2*i))
+		receive(a, b, byte(2+2*i))
+	}
+	if burst > 1 {
+		checkPendingStats(t, a, uint64(burst), uint64(burst), 0)
+		checkPendingStats(t, b, uint64(burst), uint64(burst), 0)
+	}
 	sessions := []*sessionInfo{activeOpen(t, a, b), activeOpen(t, b, a)}
 	for cycle := 0; cycle < 4; cycle++ {
 		var previous [2]uint64

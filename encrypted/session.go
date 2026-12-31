@@ -41,6 +41,7 @@ type sessionManager struct {
 	pc       *PacketConn
 	sessions map[edPub]*sessionInfo
 	buffers  map[edPub]*sessionBuffer
+	pending  pendingSessionQueue
 }
 
 func (mgr *sessionManager) init(pc *PacketConn) {
@@ -70,7 +71,7 @@ func (mgr *sessionManager) _sessionForInit(pub *edPub, init *sessionInit) (*sess
 			info.sendPub, info.sendPriv = buf.init.current, buf.currentPriv
 			info.nextPub, info.nextPriv = buf.init.next, buf.nextPriv
 			info._fixShared(0, 0)
-			// The caller is responsible for sending buf.data when ready
+			// The caller hands pending payloads to the session when ready.
 		}
 	}
 	return info, buf
@@ -114,8 +115,8 @@ func (mgr *sessionManager) _handleInit(pub *edPub, init *sessionInit) {
 	}
 	if info, buf := mgr._sessionForInit(pub, init); info != nil {
 		info.handleInit(mgr, init)
-		if buf != nil && buf.data != nil {
-			info.doSend(mgr, buf.data)
+		if buf != nil {
+			mgr._drainBuffer(*pub, buf, info)
 		}
 	}
 }
@@ -128,8 +129,8 @@ func (mgr *sessionManager) _handleAck(pub *edPub, ack *sessionAck) {
 		} else {
 			info.handleInit(mgr, &ack.sessionInit)
 		}
-		if buf != nil && buf.data != nil {
-			info.doSend(mgr, buf.data)
+		if buf != nil {
+			mgr._drainBuffer(*pub, buf, info)
 		}
 	}
 }
@@ -149,16 +150,21 @@ func (mgr *sessionManager) _handleTraffic(pub *edPub, msg []byte) {
 	}
 }
 
-func (mgr *sessionManager) writeTo(toKey edPub, msg []byte) {
+func (mgr *sessionManager) writeTo(toKey edPub, msg []byte) (err error) {
 	// WARNING: unsafe to call from within an actor, must only be exposed over the PacketConn functions (which are, themselves, unsafe for actors to call in most cases, since they may block)
 	phony.Block(mgr, func() {
-		if info := mgr.sessions[toKey]; info != nil {
+		// Serialize with Close so a late write cannot recreate a buffer.
+		if mgr.pc.IsClosed() {
+			freeBytes(msg)
+			err = types.ErrClosed
+		} else if info := mgr.sessions[toKey]; info != nil {
 			info.doSend(mgr, msg)
 		} else {
 			// Need to buffer the traffic
 			mgr._bufferAndInit(toKey, msg)
 		}
 	})
+	return
 }
 
 func (mgr *sessionManager) _bufferAndInit(toKey edPub, msg []byte) {
@@ -171,17 +177,27 @@ func (mgr *sessionManager) _bufferAndInit(toKey edPub, msg []byte) {
 		buf.init = newSessionInit(&currentPub, &nextPub, 0)
 		buf.currentPriv = currentPriv
 		buf.nextPriv = nextPriv
-		buf.timer = time.AfterFunc(0, func() {})
 		mgr.buffers[toKey] = buf
 	}
-	buf.data = msg
-	buf.timer.Stop()
+	if q := &mgr.pending; q.limit != 0 && q.key == toKey {
+		q.enqueue(mgr, msg)
+	} else {
+		if buf.data != nil {
+			freeBytes(buf.data)
+		}
+		buf.data = msg
+	}
+	if buf.timer != nil {
+		buf.timer.Stop()
+	}
 	mgr.sendInit(&toKey, &buf.init)
+	buf.generation++
+	generation := buf.generation
 	buf.timer = time.AfterFunc(sessionTimeout, func() {
 		mgr.Act(nil, func() {
-			if b := mgr.buffers[toKey]; b == buf {
-				b.timer.Stop()
-				delete(mgr.buffers, toKey)
+			// A stopped timer may already have queued its callback.
+			if mgr.buffers[toKey] == buf && buf.generation == generation {
+				mgr._discardBuffer(toKey, buf)
 			}
 		})
 	})
@@ -586,4 +602,5 @@ type sessionBuffer struct {
 	currentPriv boxPriv     // pairs with init.recv
 	nextPriv    boxPriv     // pairs with init.send
 	timer       *time.Timer // time.AfterFunc to clean up
+	generation  uint64
 }

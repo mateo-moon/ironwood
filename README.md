@@ -1,3 +1,9 @@
+# Ironwood for Both2 build 44
+
+The `both2-stable-44` tag provides the shared routing library for the [iOS client](https://github.com/mateo-moon/yggdrasil-ios/tree/both2-stable-44) and [Linux peer](https://github.com/mateo-moon/yggdrasil-go/tree/both2-server-39.2-44/contrib/both2). Both use a sibling checkout named `ironwood`. The original upstream documentation follows.
+
+---
+
 # Ironwood
 
 Ironwood is a routing library with a `net.PacketConn`-compatible interface using `ed25519.PublicKey`s as addresses. Basically, you use it when you want to communicate with some other nodes in a network, but you can't guarantee that you can directly connect to every node in that network. It was written to test improvements to / replace the routing logic in [Yggdrasil](https://github.com/yggdrasil-network/yggdrasil-go), but it may be useful for other network applications.

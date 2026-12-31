@@ -105,6 +105,7 @@ func (r *router) _doMaintenance() {
 }
 
 func (r *router) _shutdown() {
+	r.pathfinder.pending.discard()
 	if r.mainTimer != nil {
 		r.mainTimer.Stop()
 		r.mainTimer = nil
@@ -157,6 +158,9 @@ func (r *router) removePeer(from phony.Actor, p *peer) {
 		delete(r.lags, p)
 		delete(r.responded, p)
 		if len(ps) == 0 {
+			if p.key == r.core.config.pendingPathKey {
+				r.pathfinder.pending.discard()
+			}
 			delete(r.peers, p.key)
 			delete(r.sent, p.key)
 			delete(r.ports, p.port)
